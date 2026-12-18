@@ -76,8 +76,13 @@ abstract class NativeWindowBase(
   }
 
   require(
-    !(partitionSpec ++ orderSpec.map(_.child)).exists(expr => containsFloat(expr.dataType)),
-    "native window does not support floating-point partition or ordering keys")
+    !(partitionSpec ++ orderSpec.map(_.child)).exists { expr =>
+      expr.dataType match {
+        case FloatType | DoubleType => false
+        case other => containsFloat(other)
+      }
+    },
+    "native window does not support nested floating-point partition or ordering keys")
 
   override val nodeName: String = groupLimit match {
     case Some(_) => "NativeWindowGroupLimit"

@@ -17,8 +17,11 @@
 package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
+import org.apache.spark.sql.auron.AuronPlanDiagnostics
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.execution.auron.plan.{NativeShuffleExchangeExec, NativeSortBase, NativeSortMergeJoinBase, NativeTakeOrderedBase, NativeWindowBase}
+
+import org.apache.auron.util.AuronTestUtils
 
 class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
   import testImplicits._
@@ -173,7 +176,7 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
     }
   }
 
-  test("floating-point window keys fall back after native sort") {
+  test("nested floating-point window keys fall back after native sort") {
     for (adaptive <- Seq("false", "true")) {
       withSQLConf(
         "spark.auron.enable.window" -> "true",
@@ -181,21 +184,19 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
         "spark.sql.shuffle.partitions" -> "2") {
         withFloatView(fileA, fileB) {
           val queries = Seq(
-            "select id, rank() over (order by d) as r from v1",
-            "select id, rank() over (partition by f order by id) as r from v1",
             "select id, rank() over (order by named_struct('d', d)) as r from v1",
-            "select * from (select id, k, row_number() over " +
-              "(partition by k order by d, id) as r from v1) where r <= 2")
+            "select * from (select id, row_number() over " +
+              "(partition by named_struct('d', d) order by id) as r from v1) where r <= 2")
           queries.foreach { query =>
             val df = checkSparkAnswer(query)
             val plan = stripAQEPlan(df.queryExecution.executedPlan)
             assert(plan.collectFirst { case _: NativeWindowBase => true }.isEmpty, plan.toString)
             assert(plan.collectFirst { case _: NativeSortBase => true }.nonEmpty, plan.toString)
             assert(plan.collectFirst { case p if p.nodeName == "Window" => true }.nonEmpty)
-            if (query.contains("row_number()")) {
-              val limits = plan.collect { case p if p.nodeName == "WindowGroupLimit" => p }
-              assert(limits.exists(_.toString.contains("Partial")), plan.toString)
-              assert(limits.exists(_.toString.contains("Final")), plan.toString)
+            if (query.contains("row_number()") && AuronTestUtils.isSparkV35OrGreater) {
+              val nodes = AuronPlanDiagnostics.collect(df.queryExecution.executedPlan)
+              assert(nodes.count(_.name == "WindowGroupLimit") >= 2, plan.toString)
+              assert(nodes.forall(_.name != "NativeWindowGroupLimit"), plan.toString)
             }
           }
         }
