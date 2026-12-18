@@ -175,3 +175,85 @@ impl WindowContext {
             .any(|expr| expr.requires_full_partition())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{ArrayRef, Float32Array, Float64Array},
+        compute::SortOptions,
+        datatypes::{Field, Schema},
+        record_batch::RecordBatch,
+    };
+    use datafusion::physical_expr::{PhysicalSortExpr, expressions::Column};
+
+    use super::WindowContext;
+
+    #[test]
+    fn float_partition_and_order_keys_use_spark_peer_equality() -> datafusion::common::Result<()> {
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(vec![
+                Some(f32::NAN),
+                Some(f32::from_bits(0xffc00001)),
+                Some(0.0),
+                Some(-0.0),
+                Some(1.0),
+                None,
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NAN),
+                Some(f64::from_bits(0xfff8000000000001)),
+                Some(0.0),
+                Some(-0.0),
+                Some(1.0),
+                None,
+            ])),
+        ];
+
+        for array in arrays {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "key",
+                array.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![array])?;
+            let key = Arc::new(Column::new("key", 0));
+            let context = WindowContext::try_new(
+                schema,
+                vec![],
+                vec![key.clone()],
+                vec![PhysicalSortExpr {
+                    expr: key,
+                    options: SortOptions {
+                        descending: true,
+                        nulls_first: false,
+                    },
+                }],
+                None,
+                true,
+            )?;
+
+            let partitions = context.get_partition_rows(&batch)?;
+            let order = context.get_order_rows(&batch)?;
+            for rows in [&partitions, &order] {
+                assert_eq!(rows.row(0), rows.row(1));
+                assert_eq!(rows.row(2), rows.row(3));
+                assert_ne!(rows.row(0), rows.row(2));
+                assert_ne!(rows.row(2), rows.row(4));
+                assert_ne!(rows.row(2), rows.row(5));
+            }
+            assert!(order.row(0) < order.row(4));
+            assert!(order.row(4) < order.row(2));
+            assert!(order.row(2) < order.row(5));
+
+            let other_batch = batch.slice(1, 3);
+            assert_eq!(
+                partitions.row(0),
+                context.get_partition_rows(&other_batch)?.row(0)
+            );
+            assert_eq!(order.row(2), context.get_order_rows(&other_batch)?.row(2));
+        }
+        Ok(())
+    }
+}
