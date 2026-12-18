@@ -17,6 +17,9 @@
 package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
+import org.apache.spark.sql.execution.auron.plan.NativeWindowBase
+
+import org.apache.auron.util.AuronTestUtils
 
 class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
   import testImplicits._
@@ -109,6 +112,44 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
       checkSparkAnswerAndOperator(
         "select * from (select id, d from v1 order by d desc nulls last, id limit 4) " +
           "where id >= 0")
+    }
+  }
+
+  test("window ranking treats NaN and signed zero peers like Spark") {
+    withLocalSort {
+      val global = checkSparkAnswerAndOperator("""select id, d,
+          |  rank() over (order by d) as r,
+          |  dense_rank() over (order by d) as dr,
+          |  percent_rank() over (order by d) as pr
+          |from v1""".stripMargin)
+      assert(collect(global.queryExecution.executedPlan) { case e: NativeWindowBase =>
+        e
+      }.nonEmpty)
+
+      val partitioned = checkSparkAnswerAndOperator("""select id, k, d,
+          |  rank() over (partition by k order by d) as r,
+          |  dense_rank() over (partition by k order by d) as dr,
+          |  percent_rank() over (partition by k order by d) as pr,
+          |  cume_dist() over (partition by k order by d) as cd
+          |from v1""".stripMargin)
+      assert(collect(partitioned.queryExecution.executedPlan) { case e: NativeWindowBase =>
+        e
+      }.nonEmpty)
+    }
+  }
+
+  test("partitioned row_number of NaN and signed zero like Spark") {
+    withLocalSort {
+      val df = checkSparkAnswerAndOperator("""select * from (
+          |  select id, k, d, row_number() over (
+          |    partition by k order by d desc nulls last, id) as rn
+          |  from v1
+          |) where rn <= 2""".stripMargin)
+      if (AuronTestUtils.isSparkV35OrGreater) {
+        assert(collect(df.queryExecution.executedPlan) {
+          case e if e.nodeName == "NativeWindowGroupLimit" => e
+        }.nonEmpty)
+      }
     }
   }
 
