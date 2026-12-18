@@ -17,7 +17,8 @@
 package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
-import org.apache.spark.sql.execution.auron.plan.NativeWindowBase
+import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
+import org.apache.spark.sql.execution.auron.plan.{NativeShuffleExchangeExec, NativeWindowBase}
 
 import org.apache.auron.util.AuronTestUtils
 
@@ -95,6 +96,35 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
       assert(
         java.lang.Float.floatToRawIntBits(singleFloat.head.getFloat(0)) ==
           java.lang.Float.floatToRawIntBits(-0.0f))
+    }
+  }
+
+  test("range-partitioned sort of NaN and signed zero like Spark") {
+    val values = (10 until 210).map(i => (i, i % 2, Some(i - 110.0), false))
+    withSQLConf("spark.sql.shuffle.partitions" -> "4", "spark.sql.adaptive.enabled" -> "false") {
+      withFloatView(fileA ++ fileB ++ values) {
+        for (order <- Seq("d asc nulls first", "f desc nulls last")) {
+          val query = s"select id, d, f from v1 order by $order, id"
+          val expectedIds = withSQLConf("spark.auron.enable" -> "false") {
+            sql(query).collect().map(_.getInt(0)).toSeq
+          }
+          val df = checkSparkAnswerAndOperator(query)
+          assert(df.collect().map(_.getInt(0)).toSeq == expectedIds)
+          val exchanges = collect(df.queryExecution.executedPlan) {
+            case e: NativeShuffleExchangeExec
+                if e.outputPartitioning.isInstanceOf[RangePartitioning] =>
+              e
+          }
+          assert(exchanges.nonEmpty)
+          assert(exchanges.exists(e => e.numPartitions > 1 && e.metrics("dataSize").value > 0))
+          val populatedPartitions = df.rdd
+            .mapPartitionsWithIndex { (index, rows) =>
+              if (rows.hasNext) Iterator(index) else Iterator.empty
+            }
+            .collect()
+          assert(populatedPartitions.length > 1)
+        }
+      }
     }
   }
 
