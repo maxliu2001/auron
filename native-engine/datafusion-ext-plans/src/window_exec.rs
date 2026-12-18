@@ -467,6 +467,159 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_float_window_peers_and_partitions() -> Result<(), Box<dyn std::error::Error>> {
+        let pairs: Vec<(ArrayRef, ArrayRef)> = vec![
+            (
+                Arc::new(Float32Array::from(vec![
+                    0.0,
+                    -0.0,
+                    0.0,
+                    -0.0,
+                    0.0,
+                    f32::NAN,
+                    f32::from_bits(0xffc00001),
+                ])),
+                Arc::new(Float32Array::from(vec![
+                    0.0,
+                    -0.0,
+                    1.0,
+                    f32::NAN,
+                    f32::from_bits(0xffc00001),
+                    0.0,
+                    -0.0,
+                ])),
+            ),
+            (
+                Arc::new(Float64Array::from(vec![
+                    0.0,
+                    -0.0,
+                    0.0,
+                    -0.0,
+                    0.0,
+                    f64::NAN,
+                    f64::from_bits(0xfff8000000000001),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    0.0,
+                    -0.0,
+                    1.0,
+                    f64::NAN,
+                    f64::from_bits(0xfff8000000000001),
+                    0.0,
+                    -0.0,
+                ])),
+            ),
+        ];
+
+        for (partition, order) in pairs {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("partition", partition.data_type().clone(), false),
+                Field::new("order", order.data_type().clone(), false),
+            ]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![partition, order])?;
+            let input = Arc::new(TestMemoryExec::try_new(&[vec![batch]], schema, None)?);
+            let window_exprs = vec![
+                WindowExpr::new(
+                    WindowFunction::RankLike(WindowRankType::RowNumber),
+                    vec![],
+                    Arc::new(Field::new("row_number", DataType::Int32, false)),
+                    DataType::Int32,
+                ),
+                WindowExpr::new(
+                    WindowFunction::RankLike(WindowRankType::Rank),
+                    vec![],
+                    Arc::new(Field::new("rank", DataType::Int32, false)),
+                    DataType::Int32,
+                ),
+                WindowExpr::new(
+                    WindowFunction::RankLike(WindowRankType::DenseRank),
+                    vec![],
+                    Arc::new(Field::new("dense_rank", DataType::Int32, false)),
+                    DataType::Int32,
+                ),
+                WindowExpr::new(
+                    WindowFunction::PercentRank,
+                    vec![],
+                    Arc::new(Field::new("percent_rank", DataType::Float64, false)),
+                    DataType::Float64,
+                ),
+                WindowExpr::new(
+                    WindowFunction::CumeDist,
+                    vec![],
+                    Arc::new(Field::new("cume_dist", DataType::Float64, false)),
+                    DataType::Float64,
+                ),
+            ];
+            let window = WindowExec::try_new(
+                input.clone(),
+                window_exprs,
+                vec![Arc::new(Column::new("partition", 0))],
+                vec![PhysicalSortExpr {
+                    expr: Arc::new(Column::new("order", 1)),
+                    options: Default::default(),
+                }],
+                None,
+                true,
+            )?;
+            let batches = datafusion::physical_plan::common::collect(
+                window.execute(0, SessionContext::new().task_ctx())?,
+            )
+            .await?;
+            assert_batches_eq!(
+                [
+                    "+-----------+-------+------------+------+------------+--------------+-----------+",
+                    "| partition | order | row_number | rank | dense_rank | percent_rank | cume_dist |",
+                    "+-----------+-------+------------+------+------------+--------------+-----------+",
+                    "| 0.0       | 0.0   | 1          | 1    | 1          | 0.0          | 0.4       |",
+                    "| -0.0      | -0.0  | 2          | 1    | 1          | 0.0          | 0.4       |",
+                    "| 0.0       | 1.0   | 3          | 3    | 2          | 0.5          | 0.6       |",
+                    "| -0.0      | NaN   | 4          | 4    | 3          | 0.75         | 1.0       |",
+                    "| 0.0       | NaN   | 5          | 4    | 3          | 0.75         | 1.0       |",
+                    "| NaN       | 0.0   | 1          | 1    | 1          | 0.0          | 1.0       |",
+                    "| NaN       | -0.0  | 2          | 1    | 1          | 0.0          | 1.0       |",
+                    "+-----------+-------+------------+------+------------+--------------+-----------+",
+                ],
+                &batches
+            );
+
+            let group_limit = WindowExec::try_new(
+                input,
+                vec![WindowExpr::new(
+                    WindowFunction::RankLike(WindowRankType::Rank),
+                    vec![],
+                    Arc::new(Field::new("rank", DataType::Int32, false)),
+                    DataType::Int32,
+                )],
+                vec![Arc::new(Column::new("partition", 0))],
+                vec![PhysicalSortExpr {
+                    expr: Arc::new(Column::new("order", 1)),
+                    options: Default::default(),
+                }],
+                Some(1),
+                false,
+            )?;
+            let batches = datafusion::physical_plan::common::collect(
+                group_limit.execute(0, SessionContext::new().task_ctx())?,
+            )
+            .await?;
+            assert_batches_eq!(
+                [
+                    "+-----------+-------+",
+                    "| partition | order |",
+                    "+-----------+-------+",
+                    "| 0.0       | 0.0   |",
+                    "| -0.0      | -0.0  |",
+                    "| NaN       | 0.0   |",
+                    "| NaN       | -0.0  |",
+                    "+-----------+-------+",
+                ],
+                &batches
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_window() -> Result<(), Box<dyn std::error::Error>> {
         let session_ctx = SessionContext::new();
         let task_ctx = session_ctx.task_ctx();
